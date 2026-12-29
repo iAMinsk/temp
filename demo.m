@@ -13,7 +13,7 @@ N = 192;
 rowWeight = 6;
 colWeight = 3;
 
-minGirth = 10;
+minGirth = 8;
 
 % ============================================================
 % RUN 1: Measure actual execution time without profiling

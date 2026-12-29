@@ -90,6 +90,8 @@ function [H, shifts, Z, info] = makeQCLDPC( ...
     info.selectedZ = [];
     info.optimizerInfo = [];
     info.finalCycleCounts = [];
+    info.finalEdgeContribution = [];
+    info.finalEdgeContributionByLength = [];
 
     % Try lifting factors from largest to smallest.
     for zIndex = 1:numel(candidateZ)
@@ -129,14 +131,27 @@ function [H, shifts, Z, info] = makeQCLDPC( ...
                 currentShifts, currentZ, minGirth, ...
                 maxIterations, maxEdgesPerIteration);
 
-            % Independently verify the final cycle condition.
-            if minGirth == 4
-                finalCounts = zeros(1, minGirth);
-                finalTotal = 0;
-            else
-                [finalCounts, ~, finalTotal] = analyzeQCCycles( ...
-                    currentShifts, currentZ, minGirth-2);
-            end
+                
+                % Independently verify the final cycle condition.
+if minGirth == 4
+
+    finalCounts = zeros(1, minGirth);
+    finalTotal = 0;
+
+    finalEdgeContribution = zeros(size(currentShifts));
+
+    finalEdgeContributionByLength = ...
+        zeros(size(currentShifts,1), ...
+              size(currentShifts,2), minGirth);
+
+else
+
+    [finalCounts, finalEdgeContribution, finalTotal, ...
+        finalEdgeContributionByLength] = analyzeQCCycles( ...
+        currentShifts, currentZ, minGirth-2, true);
+end
+
+
 
             % Reject any matrix containing forbidden cycles.
             if finalTotal ~= 0
@@ -162,6 +177,11 @@ function [H, shifts, Z, info] = makeQCLDPC( ...
             info.optimizerInfo = optimizerInfo;
             info.finalCycleCounts = finalCounts;
             info.topologyAttemptForSelectedZ = attempt;
+            info.finalEdgeContribution = finalEdgeContribution;
+
+info.finalEdgeContributionByLength = ...
+    finalEdgeContributionByLength;
+
 
             fprintf('Valid QC-LDPC matrix found.\n');
             fprintf('Lifting factor: %d\n', Z);

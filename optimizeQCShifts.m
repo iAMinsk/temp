@@ -1,23 +1,58 @@
 function [optimizedShifts, info] = optimizeQCShifts( ...
     shifts, Z, minGirth, maxIterations, maxEdgesPerIteration)
-% OPTIMIZEQCSHIFTS Greedy cycle-guided QC-LDPC shift optimization.
+% OPTIMIZEQCSHIFTS
+% Greedy optimization of QC-LDPC shifts using protograph edge contributions.
 %
-% Uses:
-%   - Shift-sum cycle-existence prefilter.
-%   - Exact simple-cycle counting.
-%   - Per-protograph-edge cycle contributions.
-%   - Per-edge, per-cycle-length contributions.
+% ALGORITHM:
+%   1. Calculate forbidden-cycle contributions for all present entries.
+%   2. Select the single entry with the highest contribution.
+%   3. Test every alternative shift for that entry.
+%   4. Select the shift producing the minimum contribution for that entry.
+%   5. Randomly break ties between equally good candidate shifts.
+%   6. Accept the change only if it strictly reduces the contribution.
+%   7. Repeat until no forbidden cycles remain or no improvement exists.
 %
-% The objective is to minimize the total number of forbidden cycles.
-% No cycle-length weighting is used.
+% INPUTS:
+%   shifts                 - Initial protograph shift matrix.
+%   Z                      - Lifting factor.
+%   minGirth               - Required minimum girth.
+%   maxIterations          - Maximum number of accepted updates.
+%                            Default: 100.
+%   maxEdgesPerIteration   - Retained for compatibility with the previous
+%                            function interface. It is no longer used:
+%                            exactly one edge is optimized per iteration.
+%
+% OUTPUTS:
+%   optimizedShifts - Optimized shift matrix.
+%   info            - Optimization statistics.
+%
+% NOTE:
+%   analyzeQCCycles must return:
+%       cycleCounts
+%       edgeContribution
+%       totalCycles
+%
+%   Each protograph entry must be counted at most once per cycle.
+
+    % ---------------------------------------------------------------
+    % Default arguments
+    % ---------------------------------------------------------------
 
     if nargin < 4 || isempty(maxIterations)
         maxIterations = 100;
     end
 
-    if nargin < 5 || isempty(maxEdgesPerIteration)
-        maxEdgesPerIteration = 5;
+    if nargin < 5
+        maxEdgesPerIteration = [];
     end
+
+    % Retain the old fifth argument for compatibility.
+    % It is intentionally not used in the revised algorithm.
+    %#ok<NASGU>
+
+    % ---------------------------------------------------------------
+    % Validate inputs
+    % ---------------------------------------------------------------
 
     validateattributes(Z, {'numeric'}, ...
         {'scalar', 'integer', 'positive', 'finite'});
@@ -28,177 +63,213 @@ function [optimizedShifts, info] = optimizeQCShifts( ...
     validateattributes(maxIterations, {'numeric'}, ...
         {'scalar', 'integer', 'nonnegative', 'finite'});
 
-    validateattributes(maxEdgesPerIteration, {'numeric'}, ...
-        {'scalar', 'integer', 'positive', 'finite'});
-
     if mod(minGirth, 2) ~= 0
         error('minGirth must be even.');
     end
 
     optimizedShifts = shifts;
 
-    [baseRows, baseCols] = size(shifts);
+    % ---------------------------------------------------------------
+    % Initialize information structure
+    % ---------------------------------------------------------------
 
     info = struct();
 
     info.initialForbiddenCycles = 0;
     info.finalForbiddenCycles = 0;
+
     info.iterations = 0;
     info.converged = false;
     info.localMinimumReached = false;
+
     info.history = [];
+    info.selectedEdges = zeros(0, 2);
+    info.selectedShifts = zeros(0, 1);
+    info.selectedContributions = zeros(0, 2);
 
-    info.finalCycleCounts = [];
-    info.finalEdgeContribution = zeros(baseRows, baseCols);
-    info.finalEdgeContributionByLength = [];
-
+    % ---------------------------------------------------------------
     % A minimum girth of 4 imposes no forbidden cycle lengths.
+    % ---------------------------------------------------------------
+
     if minGirth == 4
-
         info.converged = true;
-        info.finalCycleCounts = zeros(1, 4);
-        info.finalEdgeContributionByLength = ...
-            zeros(baseRows, baseCols, 4);
-
         return;
     end
 
     maxCycleLength = minGirth - 2;
 
-    % Initial full analysis.
-    [cycleCounts, edgeContribution, totalCycles, ...
-        edgeContributionByLength] = analyzeQCCycles( ...
-        optimizedShifts, Z, maxCycleLength, true);
+    % ---------------------------------------------------------------
+    % Initial cycle analysis
+    % ---------------------------------------------------------------
+
+    [cycleCounts, edgeContribution, totalCycles] = ...
+        analyzeQCCycles(optimizedShifts, Z, maxCycleLength);
 
     info.initialForbiddenCycles = totalCycles;
-    info.history(end+1) = totalCycles;
+    info.history = totalCycles;
 
     if totalCycles == 0
-
         info.finalForbiddenCycles = 0;
         info.converged = true;
-
-        info.finalCycleCounts = cycleCounts;
-        info.finalEdgeContribution = edgeContribution;
-        info.finalEdgeContributionByLength = ...
-            edgeContributionByLength;
-
         return;
     end
 
-    % -------------------------------------------------------------
-    % Main greedy optimization loop.
-    % -------------------------------------------------------------
+    % ---------------------------------------------------------------
+    % Main optimization loop
+    % ---------------------------------------------------------------
 
     for iteration = 1:maxIterations
 
-        % Rank present protograph edges by their total contribution.
+        % Find all present protograph entries.
         validEdges = find(optimizedShifts >= 0);
 
-        contributions = edgeContribution(validEdges);
+        currentContributions = edgeContribution(validEdges);
 
-        [sortedContributions, order] = sort( ...
-            contributions, 'descend');
+        % Select the single entry with the maximum contribution.
+        maximumContribution = max(currentContributions);
 
-        % Ignore edges that do not participate in forbidden cycles.
-        positiveCount = sum(sortedContributions > 0);
-
-        if positiveCount == 0
-            break;
+        if maximumContribution == 0
+            error(['Inconsistent cycle analysis: forbidden cycles ', ...
+                   'exist, but every edge contribution is zero.']);
         end
 
-        numberToTest = min(maxEdgesPerIteration, positiveCount);
+        % If several edges have the same maximum contribution,
+        % select the first one deterministically.
+        selectedIndex = find( ...
+            currentContributions == maximumContribution, 1, 'first');
 
-        selectedEdges = validEdges(order(1:numberToTest));
+        selectedLinearIndex = validEdges(selectedIndex);
 
-        bestTotal = totalCycles;
-        bestShifts = optimizedShifts;
-        improvementFound = false;
+        [row, col] = ind2sub( ...
+            size(optimizedShifts), selectedLinearIndex);
 
-        % ---------------------------------------------------------
-        % Evaluate alternative shifts.
-        % ---------------------------------------------------------
+        oldShift = optimizedShifts(row, col);
 
-        for selectedIndex = 1:numel(selectedEdges)
+        % -----------------------------------------------------------
+        % Evaluate every alternative shift for the selected entry.
+        % -----------------------------------------------------------
 
-            [row, col] = ind2sub( ...
-                size(optimizedShifts), selectedEdges(selectedIndex));
+        bestContribution = inf;
 
-            oldShift = optimizedShifts(row, col);
+        candidateShiftsWithMinimum = [];
 
-            for candidateShift = 0:Z-1
+        candidateCounts = {};
+        candidateContributions = {};
+        candidateTotals = [];
 
-                if candidateShift == oldShift
-                    continue;
-                end
+        for newShift = 0:Z-1
 
-                candidateShifts = optimizedShifts;
-                candidateShifts(row, col) = candidateShift;
-
-                % Count-only analysis.
-                [~, candidateTotal] = countQCCycles( ...
-                    candidateShifts, Z, maxCycleLength);
-
-                % Accept only strict improvements.
-                if candidateTotal < bestTotal
-
-                    bestTotal = candidateTotal;
-                    bestShifts = candidateShifts;
-
-                    improvementFound = true;
-                end
-
-                % Zero is the theoretical lower bound.
-                if bestTotal == 0
-                    break;
-                end
+            % Do not test the current shift.
+            if newShift == oldShift
+                continue;
             end
 
-            if bestTotal == 0
-                break;
+            % Modify only the selected entry.
+            candidateMatrix = optimizedShifts;
+            candidateMatrix(row, col) = newShift;
+
+            % Analyze the candidate matrix.
+            [newCounts, newEdgeContribution, newTotal] = ...
+                analyzeQCCycles(candidateMatrix, Z, maxCycleLength);
+
+            % IMPORTANT:
+            % The objective is the contribution of the selected entry,
+            % NOT the total number of forbidden cycles.
+            newContribution = newEdgeContribution(row, col);
+
+            % A better candidate has been found.
+            if newContribution < bestContribution
+
+                bestContribution = newContribution;
+
+                candidateShiftsWithMinimum = newShift;
+
+                candidateCounts = {newCounts};
+                candidateContributions = {newEdgeContribution};
+                candidateTotals = newTotal;
+
+            % Another candidate has the same minimum contribution.
+            elseif newContribution == bestContribution
+
+                candidateShiftsWithMinimum(end+1) = newShift;
+
+                candidateCounts{end+1} = newCounts;
+                candidateContributions{end+1} = newEdgeContribution;
+                candidateTotals(end+1) = newTotal;
             end
         end
 
-        % No tested shift improves the current solution.
-        if ~improvementFound
+        % -----------------------------------------------------------
+        % Check whether the selected entry can be improved.
+        % -----------------------------------------------------------
+
+        if isempty(candidateShiftsWithMinimum) || ...
+                bestContribution >= maximumContribution
 
             info.localMinimumReached = true;
             break;
         end
 
-        % ---------------------------------------------------------
-        % Apply the best update.
-        % Recalculate full contributions only once per update.
-        % ---------------------------------------------------------
+        % -----------------------------------------------------------
+        % Random tie-breaking
+        % -----------------------------------------------------------
 
-        optimizedShifts = bestShifts;
+        % Randomly select among all candidate shifts that produce
+        % the same minimum contribution.
+        chosenIndex = randi(numel(candidateShiftsWithMinimum));
 
-        [cycleCounts, edgeContribution, totalCycles, ...
-            edgeContributionByLength] = analyzeQCCycles( ...
-            optimizedShifts, Z, maxCycleLength, true);
+        chosenShift = candidateShiftsWithMinimum(chosenIndex);
 
-        % Verify consistency with the count-only evaluation.
-        if totalCycles ~= bestTotal
-            error('optimizeQCShifts:CountMismatch', ...
-                'Count-only and full cycle analysis disagree.');
-        end
+        % Apply the selected shift.
+        optimizedShifts(row, col) = chosenShift;
+
+        % Reuse the already calculated candidate results.
+        cycleCounts = candidateCounts{chosenIndex};
+
+        edgeContribution = candidateContributions{chosenIndex};
+
+        totalCycles = candidateTotals(chosenIndex);
+
+
+% Verify that changing one entry affects only cycles containing it.
+expectedTotal = totalCycles - maximumContribution + bestContribution;
+
+if candidateTotals(chosenIndex) ~= expectedTotal
+    error(['Cycle contribution consistency failure. ', ...
+           'The cycle analyzer may be counting contributions incorrectly.']);
+end
+
+
+
+        % -----------------------------------------------------------
+        % Record optimization history
+        % -----------------------------------------------------------
 
         info.iterations = info.iterations + 1;
+
         info.history(end+1) = totalCycles;
 
-        if totalCycles == 0
+        info.selectedEdges(end+1, :) = [row, col];
 
+        info.selectedShifts(end+1, 1) = chosenShift;
+
+        info.selectedContributions(end+1, :) = ...
+            [maximumContribution, bestContribution];
+
+        % -----------------------------------------------------------
+        % Check convergence
+        % -----------------------------------------------------------
+
+        if totalCycles == 0
             info.converged = true;
             break;
         end
     end
 
-    % -------------------------------------------------------------
-    % Final statistics.
-    % -------------------------------------------------------------
+    % ---------------------------------------------------------------
+    % Final information
+    % ---------------------------------------------------------------
 
     info.finalForbiddenCycles = totalCycles;
-    info.finalCycleCounts = cycleCounts;
-    info.finalEdgeContribution = edgeContribution;
-    info.finalEdgeContributionByLength = edgeContributionByLength;
+
 end

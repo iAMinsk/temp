@@ -220,24 +220,42 @@ function [optimizedShifts, info] = optimizeQCShifts( ...
 
         chosenShift = candidateShiftsWithMinimum(chosenIndex);
 
-        % Apply the selected shift.
-        optimizedShifts(row, col) = chosenShift;
+       % -----------------------------------------------------------
+% Verify cycle-count consistency before updating the state.
+% -----------------------------------------------------------
 
-        % Reuse the already calculated candidate results.
-        cycleCounts = candidateCounts{chosenIndex};
+% Preserve the previous total cycle count.
+previousTotalCycles = totalCycles;
 
-        edgeContribution = candidateContributions{chosenIndex};
+% The expected change is determined by the cycles containing
+% the selected protograph entry.
+expectedTotal = previousTotalCycles ...
+    - maximumContribution + bestContribution;
 
-        totalCycles = candidateTotals(chosenIndex);
+actualTotal = candidateTotals(chosenIndex);
 
+if actualTotal ~= expectedTotal
+    fprintf('\nCycle contribution consistency failure:\n');
+    fprintf('Previous total cycles: %d\n', previousTotalCycles);
+    fprintf('Old edge contribution: %d\n', maximumContribution);
+    fprintf('New edge contribution: %d\n', bestContribution);
+    fprintf('Expected total cycles: %d\n', expectedTotal);
+    fprintf('Actual total cycles: %d\n', actualTotal);
 
-% Verify that changing one entry affects only cycles containing it.
-expectedTotal = totalCycles - maximumContribution + bestContribution;
-
-if candidateTotals(chosenIndex) ~= expectedTotal
-    error(['Cycle contribution consistency failure. ', ...
-           'The cycle analyzer may be counting contributions incorrectly.']);
+    error('Cycle contribution consistency check failed.');
 end
+
+% -----------------------------------------------------------
+% Apply the selected shift and update the analysis results.
+% -----------------------------------------------------------
+
+optimizedShifts(row, col) = chosenShift;
+
+cycleCounts = candidateCounts{chosenIndex};
+
+edgeContribution = candidateContributions{chosenIndex};
+
+totalCycles = actualTotal;
 
 
 

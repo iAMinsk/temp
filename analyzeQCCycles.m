@@ -115,8 +115,13 @@ function [cycleCounts, edgeContribution, totalCycles, ...
 
     edgeContribution = zeros(baseRows, baseCols);
 
+if computeContributions
     edgeContributionByLength = zeros( ...
         baseRows, baseCols, maxCycleLength + 1);
+else
+    edgeContributionByLength = [];
+end
+
 
     % Track visited lifted nodes, not merely protograph nodes.
     visited = false(numLiftedNodes, 1);
@@ -280,9 +285,8 @@ function [cycleCounts, edgeContribution, totalCycles, ...
     end
 
     % Sum contributions over all cycle lengths.
+    if computeContributions
     edgeContribution = sum(edgeContributionByLength, 3);
-
-    if ~computeContributions
-        edgeContribution(:) = 0;
     end
+    
 end

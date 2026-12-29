@@ -1,29 +1,44 @@
-function [cycleCounts, edgeContribution, totalCycles] = analyzeQCCycles(shifts, Z, maxCycleLength)
-% ANALYZEQCCYCLES Count actual simple cycles in a lifted QC-LDPC Tanner graph.
+function [cycleCounts, edgeContribution, totalCycles, ...
+    edgeContributionByLength] = analyzeQCCycles( ...
+    shifts, Z, maxCycleLength, computeContributions)
+% ANALYZEQCCYCLES Analyze simple cycles using protograph shifts.
 %
 % INPUTS:
-%   shifts          - Base shift matrix. -1 means no circulant block.
-%                     Valid shifts are integers in [0, Z-1].
-%   Z               - Lifting factor.
-%   maxCycleLength  - Maximum even cycle length to examine.
+%   shifts              - Protograph shift matrix (-1 = absent block).
+%   Z                   - Lifting factor.
+%   maxCycleLength      - Maximum even cycle length to examine.
+%   computeContributions- Whether to calculate edge contributions.
+%                         Default: true.
 %
-% OUTPUTS: 
-%   cycleCounts      - Row vector. cycleCounts(L+1) is the number of
-%                      distinct simple cycles of length L.
-%   edgeContribution - Matrix with the same size as shifts. Each entry
-%                      counts how many detected cycles contain that block.
-%   totalCycles      - Total number of detected cycles.
+% OUTPUTS:
+%   cycleCounts         - cycleCounts(L+1) = number of length-L cycles.
+%   edgeContribution    - Total contribution of each protograph edge.
+%   totalCycles         - Total number of detected simple cycles.
+%   edgeContributionByLength
+%                       - 3-D array. Entry (i,j,L+1) counts the
+%                         length-L cycles containing protograph edge (i,j).
+%
+% METHOD:
+%   Uses protograph adjacency and signed shift accumulation.
+%   A path closes in the lifted graph when its accumulated shift
+%   is zero modulo Z.
+%
+%   Visited lifted nodes are tracked to ensure that only SIMPLE
+%   cycles are counted, not arbitrary closed walks.
+%
+%   Each undirected lifted cycle is counted exactly once.
 %
 % NOTES:
-%   - Counts simple cycles, not merely closed walks.
-%   - Counts each undirected cycle once, regardless of starting node
-%     or traversal direction.
-%   - Contributions are aggregated at the protograph-block level.
-%   - This function is exact up to maxCycleLength, but its runtime can
-%     grow rapidly as maxCycleLength increases.
+%   A protograph edge is counted at most once per detected cycle,
+%   even if that cycle uses the same protograph position more than once.
+
+    if nargin < 4 || isempty(computeContributions)
+        computeContributions = true;
+    end
 
     validateattributes(Z, {'numeric'}, ...
         {'scalar', 'integer', 'positive', 'finite'});
+
     validateattributes(maxCycleLength, {'numeric'}, ...
         {'scalar', 'integer', '>=', 4, 'finite'});
 
@@ -31,24 +46,42 @@ function [cycleCounts, edgeContribution, totalCycles] = analyzeQCCycles(shifts, 
         error('maxCycleLength must be even.');
     end
 
-    [baseRows, baseCols] = size(shifts);
-
-    if any(shifts(:) < -1) || any(shifts(:) >= Z) || ...
-            any(shifts(:) ~= fix(shifts(:)))
-        error('Invalid shift value. Use -1 or an integer in [0,Z-1].');
+    if ~isscalar(computeContributions) || ...
+            ~islogical(computeContributions)
+        error('computeContributions must be a logical scalar.');
     end
 
-    % Number of check and variable nodes in the lifted graph.
+    [baseRows, baseCols] = size(shifts);
+
+    if isempty(shifts) || ~isnumeric(shifts) || ~isreal(shifts) || ...
+            any(~isfinite(shifts(:))) || ...
+            any(shifts(:) < -1) || ...
+            any(shifts(:) >= Z) || ...
+            any(shifts(:) ~= fix(shifts(:)))
+
+        error('Invalid shifts. Use -1 or integers from 0 to Z-1.');
+    end
+
+    % Number of nodes in the protograph.
+    numBaseNodes = baseRows + baseCols;
+
+    % Number of nodes in the lifted Tanner graph.
     numChecks = baseRows * Z;
-    numVars   = baseCols * Z;
-    numNodes  = numChecks + numVars;
+    numVars = baseCols * Z;
+    numLiftedNodes = numChecks + numVars;
 
-    % Adjacency information for the lifted Tanner graph.
-    adjacency = cell(numNodes, 1);
-    blockRow  = cell(numNodes, 1);
-    blockCol  = cell(numNodes, 1);
+    % -------------------------------------------------------------
+    % Build protograph adjacency.
+    %
+    % Check-to-variable traversal: +s
+    % Variable-to-check traversal: -s
+    % -------------------------------------------------------------
 
-    % Construct the lifted graph directly from the shift matrix.
+    neighbors = cell(numBaseNodes, 1);
+    edgeShifts = cell(numBaseNodes, 1);
+    edgeRows = cell(numBaseNodes, 1);
+    edgeCols = cell(numBaseNodes, 1);
+
     for i = 1:baseRows
         for j = 1:baseCols
 
@@ -58,136 +91,198 @@ function [cycleCounts, edgeContribution, totalCycles] = analyzeQCCycles(shifts, 
                 continue;
             end
 
-            for r = 0:Z-1
+            checkNode = i;
+            variableNode = baseRows + j;
 
-                checkNode = i*Z - Z + r + 1;
+            neighbors{checkNode}(end+1) = variableNode;
+            edgeShifts{checkNode}(end+1) = s;
+            edgeRows{checkNode}(end+1) = i;
+            edgeCols{checkNode}(end+1) = j;
 
-                % Circulant convention:
-                % H(r, mod(r+s,Z)) = 1.
-                v = mod(r + s, Z);
-                variableNode = numChecks + (j-1)*Z + v + 1;
-
-                adjacency{checkNode}(end+1) = variableNode;
-                blockRow{checkNode}(end+1) = i;
-                blockCol{checkNode}(end+1) = j;
-
-                adjacency{variableNode}(end+1) = checkNode;
-                blockRow{variableNode}(end+1) = i;
-                blockCol{variableNode}(end+1) = j;
-            end
+            neighbors{variableNode}(end+1) = checkNode;
+            edgeShifts{variableNode}(end+1) = -s;
+            edgeRows{variableNode}(end+1) = i;
+            edgeCols{variableNode}(end+1) = j;
         end
     end
 
-    % Results.
+    % -------------------------------------------------------------
+    % Initialize results.
+    % -------------------------------------------------------------
+
     cycleCounts = zeros(1, maxCycleLength + 1);
-    edgeContribution = zeros(baseRows, baseCols);
     totalCycles = 0;
 
-    % A cycle is counted only from its smallest-numbered node.
-    % Since all check nodes have smaller IDs than variable nodes,
-    % every cycle is guaranteed to have a check node as its minimum.
-    visited = false(numNodes, 1);
+    edgeContribution = zeros(baseRows, baseCols);
+
+    edgeContributionByLength = zeros( ...
+        baseRows, baseCols, maxCycleLength + 1);
+
+    % Track visited lifted nodes, not merely protograph nodes.
+    visited = false(numLiftedNodes, 1);
+
     pathNodes = zeros(maxCycleLength + 1, 1);
-    pathBlockRows = zeros(maxCycleLength, 1);
-    pathBlockCols = zeros(maxCycleLength, 1);
+
+    if computeContributions
+        pathBlockRows = zeros(maxCycleLength, 1);
+        pathBlockCols = zeros(maxCycleLength, 1);
+    end
+
+    % -------------------------------------------------------------
+    % Start from every lifted check node.
+    %
+    % Every cycle contains a check node. The smallest-node rule
+    % ensures that each cycle has only one canonical starting node.
+    % -------------------------------------------------------------
 
     for startNode = 1:numChecks
+
+        startBaseNode = ceil(startNode / Z);
+        startPhase = mod(startNode - 1, Z);
 
         visited(startNode) = true;
         pathNodes(1) = startNode;
 
-        searchCycles(startNode, 1, startNode);
+        searchCycles(startBaseNode, startPhase, ...
+            0, 0, startNode);
 
         visited(startNode) = false;
     end
 
-    % ---------------------------------------------------------------
-    % Nested depth-first search.
-    % depth is the number of edges currently in the path.
-    % ---------------------------------------------------------------
-    function searchCycles(currentNode, depth, startNode)
+    % -------------------------------------------------------------
+    % Nested recursive search.
+    % -------------------------------------------------------------
+
+    function searchCycles(currentBaseNode, currentPhase, ...
+            depth, shiftSum, startLiftedNode)
 
         if depth >= maxCycleLength
             return;
         end
 
-        neighbors = adjacency{currentNode};
+        nodeNeighbors = neighbors{currentBaseNode};
 
-        for edgeIndex = 1:numel(neighbors)
+        for edgeIndex = 1:numel(nodeNeighbors)
 
-            nextNode = neighbors(edgeIndex);
+            nextBaseNode = nodeNeighbors(edgeIndex);
 
-            edgeRow = blockRow{currentNode}(edgeIndex);
-            edgeCol = blockCol{currentNode}(edgeIndex);
+            shift = edgeShifts{currentBaseNode}(edgeIndex);
 
-            % A return to the start closes a cycle.
-            if nextNode == startNode
+            nextShiftSum = shiftSum + shift;
 
-                newLength = depth + 1;
+            % This is the modular shift-sum condition.
+            nextPhase = mod(currentPhase + shift, Z);
 
-                if newLength >= 4 && mod(newLength, 2) == 0
+            % Convert the next protograph state into a lifted node ID.
+            if nextBaseNode <= baseRows
+
+                nextLiftedNode = ...
+                    (nextBaseNode - 1) * Z + nextPhase + 1;
+
+            else
+
+                variableIndex = nextBaseNode - baseRows;
+
+                nextLiftedNode = numChecks + ...
+                    (variableIndex - 1) * Z + nextPhase + 1;
+            end
+
+            newLength = depth + 1;
+
+            % -----------------------------------------------------
+            % A return to the starting lifted node closes a cycle.
+            % -----------------------------------------------------
+
+            if nextLiftedNode == startLiftedNode
+
+                if newLength >= 4 && mod(newLength, 2) == 0 && ...
+                        mod(nextShiftSum, Z) == 0
 
                     % Suppress reverse-direction duplicates.
-                    if pathNodes(2) < currentNode
+                    if pathNodes(2) < pathNodes(depth + 1)
 
                         cycleCounts(newLength + 1) = ...
                             cycleCounts(newLength + 1) + 1;
 
                         totalCycles = totalCycles + 1;
 
-                        
-% Collect all protograph positions used by this cycle.
-% The closing edge must also be included.
-cycleEdges = [ ...
-    pathBlockRows(1:depth), ...
-    pathBlockCols(1:depth)];
+                        if computeContributions
 
-cycleEdges = [cycleEdges; edgeRow, edgeCol];
+                            closingRow = edgeRows{currentBaseNode}(edgeIndex);
+                            closingCol = edgeCols{currentBaseNode}(edgeIndex);
 
-% A simple lifted cycle can use different lifted edges
-% belonging to the same protograph block.
-% Count that protograph position only once per cycle.
-uniqueCycleEdges = unique(cycleEdges, 'rows');
+                            cycleEdges = [ ...
+                                pathBlockRows(1:depth), ...
+                                pathBlockCols(1:depth)];
 
-% Increment the contribution of each participating
-% protograph position exactly once.
-for p = 1:size(uniqueCycleEdges, 1)
+                            cycleEdges = [cycleEdges; ...
+                                closingRow, closingCol];
 
-    blockRow = uniqueCycleEdges(p, 1);
-    blockCol = uniqueCycleEdges(p, 2);
+                            % Count each protograph position once per cycle.
+                            uniqueCycleEdges = unique(cycleEdges, 'rows');
 
-    edgeContribution(blockRow, blockCol) = ...
-        edgeContribution(blockRow, blockCol) + 1;
-end
+                            for p = 1:size(uniqueCycleEdges, 1)
 
+                                r = uniqueCycleEdges(p, 1);
+                                c = uniqueCycleEdges(p, 2);
+
+                                edgeContributionByLength(r,c, ...
+                                    newLength + 1) = ...
+                                    edgeContributionByLength(r,c, ...
+                                    newLength + 1) + 1;
+                            end
+                        end
                     end
                 end
 
                 continue;
             end
 
-            % Enforce the smallest-node starting rule.
-            if nextNode < startNode
+            % -----------------------------------------------------
+            % Enforce canonical starting node.
+            % -----------------------------------------------------
+
+            if nextLiftedNode < startLiftedNode
                 continue;
             end
 
-            % A simple cycle cannot revisit a node.
-            if visited(nextNode)
+            % A simple cycle cannot revisit a lifted node.
+            if visited(nextLiftedNode)
                 continue;
             end
 
-            if depth + 1 >= maxCycleLength
+            if newLength >= maxCycleLength
                 continue;
             end
 
-            visited(nextNode) = true;
-            pathNodes(depth + 2) = nextNode;
-            pathBlockRows(depth + 1) = edgeRow;
-            pathBlockCols(depth + 1) = edgeCol;
+            % -----------------------------------------------------
+            % Extend the current path.
+            % -----------------------------------------------------
 
-            searchCycles(nextNode, depth + 1, startNode);
+            visited(nextLiftedNode) = true;
 
-            visited(nextNode) = false;
+            pathNodes(depth + 2) = nextLiftedNode;
+
+            if computeContributions
+
+                pathBlockRows(depth + 1) = ...
+                    edgeRows{currentBaseNode}(edgeIndex);
+
+                pathBlockCols(depth + 1) = ...
+                    edgeCols{currentBaseNode}(edgeIndex);
+            end
+
+            searchCycles(nextBaseNode, nextPhase, ...
+                newLength, nextShiftSum, startLiftedNode);
+
+            visited(nextLiftedNode) = false;
         end
+    end
+
+    % Sum contributions over all cycle lengths.
+    edgeContribution = sum(edgeContributionByLength, 3);
+
+    if ~computeContributions
+        edgeContribution(:) = 0;
     end
 end

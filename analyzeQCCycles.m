@@ -1,40 +1,54 @@
 function [cycleCounts, edgeContribution, totalCycles, ...
     edgeContributionByLength] = analyzeQCCycles( ...
     shifts, Z, maxCycleLength, computeContributions)
-% ANALYZEQCCYCLES Analyze simple cycles using protograph shifts.
+% ANALYZEQCCYCLES
+% Count simple cycles in a QC-LDPC Tanner graph using protograph
+% traversal and modular shift accumulation.
+%
+% This implementation does not construct the lifted Tanner graph.
 %
 % INPUTS:
-%   shifts              - Protograph shift matrix (-1 = absent block).
+%   shifts              - Protograph shift matrix.
+%                         -1 denotes an absent circulant block.
+%                         Other entries must be in [0,Z-1].
+%
 %   Z                   - Lifting factor.
+%
 %   maxCycleLength      - Maximum even cycle length to examine.
-%   computeContributions- Whether to calculate edge contributions.
-%                         Default: true.
+%
+%   computeContributions - Optional logical flag.
+%                          true (default): calculate edge contributions.
+%                          false: calculate cycle counts only.
 %
 % OUTPUTS:
-%   cycleCounts         - cycleCounts(L+1) = number of length-L cycles.
-%   edgeContribution    - Total contribution of each protograph edge.
-%   totalCycles         - Total number of detected simple cycles.
-%   edgeContributionByLength
-%                       - 3-D array. Entry (i,j,L+1) counts the
-%                         length-L cycles containing protograph edge (i,j).
+%   cycleCounts:
+%       cycleCounts(L+1) gives the number of distinct simple lifted
+%       cycles of length L.
 %
-% METHOD:
-%   Uses protograph adjacency and signed shift accumulation.
-%   A path closes in the lifted graph when its accumulated shift
-%   is zero modulo Z.
+%   edgeContribution:
+%       Number of detected cycles containing each protograph entry.
 %
-%   Visited lifted nodes are tracked to ensure that only SIMPLE
-%   cycles are counted, not arbitrary closed walks.
+%   totalCycles:
+%       Total number of detected simple lifted cycles.
 %
-%   Each undirected lifted cycle is counted exactly once.
+%   edgeContributionByLength:
+%       edgeContributionByLength(i,j,L+1) gives the number of
+%       length-L cycles containing protograph entry (i,j).
 %
-% NOTES:
-%   A protograph edge is counted at most once per detected cycle,
-%   even if that cycle uses the same protograph position more than once.
+% ALGORITHM:
+%   - Enumerate protograph paths with modular phase accumulation.
+%   - Fix the starting lifting phase to zero.
+%   - Enforce simplicity using (base node, lifting phase).
+%   - Canonicalize cycle representations to remove duplicates.
+%   - Account for rotational symmetry to obtain actual lifted counts.
+%
+% IMPORTANT:
+%   This is an exact cycle counter up to maxCycleLength.
+%   Its performance depends on the number of protograph paths.
 
-    if nargin < 4 || isempty(computeContributions)
-        computeContributions = true;
-    end
+    % ---------------------------------------------------------------
+    % Input validation
+    % ---------------------------------------------------------------
 
     validateattributes(Z, {'numeric'}, ...
         {'scalar', 'integer', 'positive', 'finite'});
@@ -46,39 +60,37 @@ function [cycleCounts, edgeContribution, totalCycles, ...
         error('maxCycleLength must be even.');
     end
 
-    if ~isscalar(computeContributions) || ...
-            ~islogical(computeContributions)
-        error('computeContributions must be a logical scalar.');
+    if nargin < 4 || isempty(computeContributions)
+        computeContributions = true;
     end
+
+    validateattributes(computeContributions, {'logical'}, ...
+        {'scalar'});
 
     [baseRows, baseCols] = size(shifts);
 
-    if isempty(shifts) || ~isnumeric(shifts) || ~isreal(shifts) || ...
-            any(~isfinite(shifts(:))) || ...
-            any(shifts(:) < -1) || ...
-            any(shifts(:) >= Z) || ...
-            any(shifts(:) ~= fix(shifts(:)))
+    if any(shifts(:) < -1) || ...
+       any(shifts(:) >= Z) || ...
+       any(shifts(:) ~= fix(shifts(:)))
 
-        error('Invalid shifts. Use -1 or integers from 0 to Z-1.');
+        error('Invalid shift value. Use -1 or an integer in [0,Z-1].');
     end
 
-    % Number of nodes in the protograph.
+    % ---------------------------------------------------------------
+    % Build protograph adjacency information.
+    %
+    % Base check nodes:    1 ... baseRows
+    % Base variable nodes: baseRows+1 ... baseRows+baseCols
+    %
+    % Check -> variable: +shift
+    % Variable -> check: -shift
+    % ---------------------------------------------------------------
+
     numBaseNodes = baseRows + baseCols;
 
-    % Number of nodes in the lifted Tanner graph.
-    numChecks = baseRows * Z;
-    numVars = baseCols * Z;
-    numLiftedNodes = numChecks + numVars;
-
-    % -------------------------------------------------------------
-    % Build protograph adjacency.
-    %
-    % Check-to-variable traversal: +s
-    % Variable-to-check traversal: -s
-    % -------------------------------------------------------------
-
     neighbors = cell(numBaseNodes, 1);
-    edgeShifts = cell(numBaseNodes, 1);
+    phaseDelta = cell(numBaseNodes, 1);
+
     edgeRows = cell(numBaseNodes, 1);
     edgeCols = cell(numBaseNodes, 1);
 
@@ -94,165 +106,200 @@ function [cycleCounts, edgeContribution, totalCycles, ...
             checkNode = i;
             variableNode = baseRows + j;
 
+            % Check-to-variable traversal.
             neighbors{checkNode}(end+1) = variableNode;
-            edgeShifts{checkNode}(end+1) = s;
+            phaseDelta{checkNode}(end+1) = s;
+
             edgeRows{checkNode}(end+1) = i;
             edgeCols{checkNode}(end+1) = j;
 
+            % Variable-to-check traversal.
             neighbors{variableNode}(end+1) = checkNode;
-            edgeShifts{variableNode}(end+1) = -s;
+            phaseDelta{variableNode}(end+1) = -s;
+
             edgeRows{variableNode}(end+1) = i;
             edgeCols{variableNode}(end+1) = j;
         end
     end
 
-    % -------------------------------------------------------------
-    % Initialize results.
-    % -------------------------------------------------------------
+    % ---------------------------------------------------------------
+    % Initialize outputs
+    % ---------------------------------------------------------------
 
     cycleCounts = zeros(1, maxCycleLength + 1);
+
     totalCycles = 0;
 
     edgeContribution = zeros(baseRows, baseCols);
 
-if computeContributions
-    edgeContributionByLength = zeros( ...
-        baseRows, baseCols, maxCycleLength + 1);
-else
-    edgeContributionByLength = [];
-end
+    if computeContributions
+        edgeContributionByLength = ...
+            zeros(baseRows, baseCols, maxCycleLength + 1);
+    else
+        edgeContributionByLength = [];
+    end
 
+    % ---------------------------------------------------------------
+    % DFS state
+    % ---------------------------------------------------------------
 
-    % Track visited lifted nodes, not merely protograph nodes.
-    visited = false(numLiftedNodes, 1);
+    % The path contains base-node indices and their lifting phases.
+    pathNodes = zeros(maxCycleLength, 1);
+    pathPhases = zeros(maxCycleLength, 1);
 
-    pathNodes = zeros(maxCycleLength + 1, 1);
+    % Store the protograph entry associated with each path edge.
+    pathBlockRows = zeros(maxCycleLength, 1);
+    pathBlockCols = zeros(maxCycleLength, 1);
+
+    % Visited lifted-node states.
+    % State (node,phase) maps to:
+    % (node-1)*Z + phase + 1
+    visited = false(numBaseNodes * Z, 1);
+
+    % Canonical cycle keys prevent duplicate counting.
+    seenCycles = containers.Map( ...
+        'KeyType', 'char', 'ValueType', 'logical');
+
+    % ---------------------------------------------------------------
+    % Start from each base check node at phase zero.
+    %
+    % This removes the need to repeat the same search for all Z
+    % equivalent starting phases.
+    % ---------------------------------------------------------------
+
+    for startNode = 1:baseRows
+
+        startPhase = 0;
+
+        startState = (startNode - 1)*Z + startPhase + 1;
+
+        visited(startState) = true;
+
+        pathNodes(1) = startNode;
+        pathPhases(1) = startPhase;
+
+        searchCycles(startNode, startPhase, 0, startNode);
+
+        visited(startState) = false;
+    end
+
+    % ---------------------------------------------------------------
+    % Aggregate cycle contributions across lengths.
+    % ---------------------------------------------------------------
 
     if computeContributions
-        pathBlockRows = zeros(maxCycleLength, 1);
-        pathBlockCols = zeros(maxCycleLength, 1);
+        edgeContribution = sum(edgeContributionByLength, 3);
     end
 
-    % -------------------------------------------------------------
-    % Start from every lifted check node.
-    %
-    % Every cycle contains a check node. The smallest-node rule
-    % ensures that each cycle has only one canonical starting node.
-    % -------------------------------------------------------------
+    % =================================================================
+    % Nested DFS
+    % =================================================================
 
-    for startNode = 1:numChecks
-
-        startBaseNode = ceil(startNode / Z);
-        startPhase = mod(startNode - 1, Z);
-
-        visited(startNode) = true;
-        pathNodes(1) = startNode;
-
-        searchCycles(startBaseNode, startPhase, ...
-            0, 0, startNode);
-
-        visited(startNode) = false;
-    end
-
-    % -------------------------------------------------------------
-    % Nested recursive search.
-    % -------------------------------------------------------------
-
-    function searchCycles(currentBaseNode, currentPhase, ...
-            depth, shiftSum, startLiftedNode)
+    function searchCycles(currentNode, currentPhase, depth, startNode)
 
         if depth >= maxCycleLength
             return;
         end
 
-        nodeNeighbors = neighbors{currentBaseNode};
+        currentNeighbors = neighbors{currentNode};
+        currentDeltas = phaseDelta{currentNode};
 
-        for edgeIndex = 1:numel(nodeNeighbors)
+        currentEdgeRows = edgeRows{currentNode};
+        currentEdgeCols = edgeCols{currentNode};
 
-            nextBaseNode = nodeNeighbors(edgeIndex);
+        for edgeIndex = 1:numel(currentNeighbors)
 
-            shift = edgeShifts{currentBaseNode}(edgeIndex);
+            nextNode = currentNeighbors(edgeIndex);
 
-            nextShiftSum = shiftSum + shift;
-
-            % This is the modular shift-sum condition.
-            nextPhase = mod(currentPhase + shift, Z);
-
-            % Convert the next protograph state into a lifted node ID.
-            if nextBaseNode <= baseRows
-
-                nextLiftedNode = ...
-                    (nextBaseNode - 1) * Z + nextPhase + 1;
-
-            else
-
-                variableIndex = nextBaseNode - baseRows;
-
-                nextLiftedNode = numChecks + ...
-                    (variableIndex - 1) * Z + nextPhase + 1;
-            end
+            nextPhase = mod( ...
+                currentPhase + currentDeltas(edgeIndex), Z);
 
             newLength = depth + 1;
 
-            % -----------------------------------------------------
-            % A return to the starting lifted node closes a cycle.
-            % -----------------------------------------------------
+            % -------------------------------------------------------
+            % Check whether the path closes at its starting lifted node.
+            % -------------------------------------------------------
 
-            if nextLiftedNode == startLiftedNode
+            if nextNode == startNode && nextPhase == 0
 
-                if newLength >= 4 && mod(newLength, 2) == 0 && ...
-                        mod(nextShiftSum, Z) == 0
+                if newLength < 4 || mod(newLength, 2) ~= 0
+                    continue;
+                end
 
-                    % Suppress reverse-direction duplicates.
-                    if pathNodes(2) < pathNodes(depth + 1)
+                % The cycle currently contains newLength distinct
+                % lifted nodes, with the closing node omitted.
+                cycleNodes = pathNodes(1:newLength);
+                cyclePhases = pathPhases(1:newLength);
 
-                        cycleCounts(newLength + 1) = ...
-                            cycleCounts(newLength + 1) + 1;
+                % Find the canonical representation of this cycle.
+                canonicalSequence = getCanonicalSequence( ...
+                    cycleNodes, cyclePhases, Z);
 
-                        totalCycles = totalCycles + 1;
+                cycleKey = sprintf('%d,', canonicalSequence);
 
-                        if computeContributions
+                % Reject duplicate representations.
+                if isKey(seenCycles, cycleKey)
+                    continue;
+                end
 
-                            closingRow = edgeRows{currentBaseNode}(edgeIndex);
-                            closingCol = edgeCols{currentBaseNode}(edgeIndex);
+                seenCycles(cycleKey) = true;
 
-                            cycleEdges = [ ...
-                                pathBlockRows(1:depth), ...
-                                pathBlockCols(1:depth)];
+                % ---------------------------------------------------
+                % Determine the number of distinct cycles generated
+                % by global cyclic translations of this representative.
+                % ---------------------------------------------------
 
-                            cycleEdges = [cycleEdges; ...
-                                closingRow, closingCol];
+                multiplicity = getOrbitMultiplicity( ...
+                    cycleNodes, cyclePhases, Z);
 
-                            % Count each protograph position once per cycle.
-                            uniqueCycleEdges = unique(cycleEdges, 'rows');
+                cycleCounts(newLength + 1) = ...
+                    cycleCounts(newLength + 1) + multiplicity;
 
-                            for p = 1:size(uniqueCycleEdges, 1)
+                totalCycles = totalCycles + multiplicity;
 
-                                r = uniqueCycleEdges(p, 1);
-                                c = uniqueCycleEdges(p, 2);
+                % ---------------------------------------------------
+                % Calculate protograph edge contributions.
+                % Each protograph position is counted once per cycle.
+                % ---------------------------------------------------
 
-                                edgeContributionByLength(r,c, ...
-                                    newLength + 1) = ...
-                                    edgeContributionByLength(r,c, ...
-                                    newLength + 1) + 1;
-                            end
-                        end
+                if computeContributions
+
+                    cycleBlockRows = pathBlockRows(1:depth);
+                    cycleBlockCols = pathBlockCols(1:depth);
+
+                    % Include the closing edge.
+                    cycleBlockRows(end+1) = currentEdgeRows(edgeIndex);
+                    cycleBlockCols(end+1) = currentEdgeCols(edgeIndex);
+
+                    cycleBlocks = unique( ...
+                        [cycleBlockRows(:), cycleBlockCols(:)], 'rows');
+
+                    for p = 1:size(cycleBlocks, 1)
+
+                        blockRow = cycleBlocks(p, 1);
+                        blockCol = cycleBlocks(p, 2);
+
+                        edgeContributionByLength( ...
+                            blockRow, blockCol, newLength + 1) = ...
+                            edgeContributionByLength( ...
+                            blockRow, blockCol, newLength + 1) ...
+                            + multiplicity;
                     end
                 end
 
                 continue;
             end
 
-            % -----------------------------------------------------
-            % Enforce canonical starting node.
-            % -----------------------------------------------------
+            % -------------------------------------------------------
+            % Enforce simple lifted-cycle condition.
+            %
+            % A repeated protograph node is allowed if its lifting
+            % phase differs. A repeated lifted node is not allowed.
+            % -------------------------------------------------------
 
-            if nextLiftedNode < startLiftedNode
-                continue;
-            end
+            nextState = (nextNode - 1)*Z + nextPhase + 1;
 
-            % A simple cycle cannot revisit a lifted node.
-            if visited(nextLiftedNode)
+            if visited(nextState)
                 continue;
             end
 
@@ -260,33 +307,147 @@ end
                 continue;
             end
 
-            % -----------------------------------------------------
-            % Extend the current path.
-            % -----------------------------------------------------
+            % -------------------------------------------------------
+            % Extend the path.
+            % -------------------------------------------------------
 
-            visited(nextLiftedNode) = true;
+            visited(nextState) = true;
 
-            pathNodes(depth + 2) = nextLiftedNode;
+            pathNodes(newLength + 1) = nextNode;
+            pathPhases(newLength + 1) = nextPhase;
 
-            if computeContributions
+            pathBlockRows(newLength) = currentEdgeRows(edgeIndex);
+            pathBlockCols(newLength) = currentEdgeCols(edgeIndex);
 
-                pathBlockRows(depth + 1) = ...
-                    edgeRows{currentBaseNode}(edgeIndex);
+            searchCycles(nextNode, nextPhase, newLength, startNode);
 
-                pathBlockCols(depth + 1) = ...
-                    edgeCols{currentBaseNode}(edgeIndex);
-            end
-
-            searchCycles(nextBaseNode, nextPhase, ...
-                newLength, nextShiftSum, startLiftedNode);
-
-            visited(nextLiftedNode) = false;
+            visited(nextState) = false;
         end
     end
 
-    % Sum contributions over all cycle lengths.
-    if computeContributions
-    edgeContribution = sum(edgeContributionByLength, 3);
+    % =================================================================
+    % Canonical cycle representation
+    % =================================================================
+
+    function canonical = getCanonicalSequence(nodes, phases, liftingFactor)
+
+        L = numel(nodes);
+
+        canonical = [];
+
+        % A cycle is bipartite. Only check-node positions are
+        % considered as possible starting positions.
+        checkPositions = 1:2:L;
+
+        for direction = [1, -1]
+
+            for startPosition = checkPositions
+
+                indices = mod( ...
+                    (startPosition - 1) + direction*(0:L-1), L) + 1;
+
+                rotatedNodes = nodes(indices);
+                rotatedPhases = phases(indices);
+
+                % Normalize the phase of the first node to zero.
+                normalizedPhases = mod( ...
+                    rotatedPhases - rotatedPhases(1), liftingFactor);
+
+                candidate = zeros(1, 2*L);
+
+                candidate(1:2:end) = rotatedNodes;
+                candidate(2:2:end) = normalizedPhases;
+
+                if isempty(canonical) || ...
+                        lexicographicallySmaller(candidate, canonical)
+
+                    canonical = candidate;
+                end
+            end
+        end
     end
-    
+
+    % =================================================================
+    % Lexicographic comparison
+    % =================================================================
+
+    function result = lexicographicallySmaller(a, b)
+
+        result = false;
+
+        for q = 1:numel(a)
+
+            if a(q) < b(q)
+                result = true;
+                return;
+            elseif a(q) > b(q)
+                return;
+            end
+        end
+    end
+
+    % =================================================================
+    % Rotational orbit multiplicity
+    %
+    % A representative may have rotational symmetry. Therefore,
+    % its number of distinct lifted translations is not always Z.
+    %
+    % Calculate the number of translations preserving its complete
+    % lifted edge set, then return Z divided by that stabilizer size.
+    % =================================================================
+
+    function multiplicity = getOrbitMultiplicity(nodes, phases, liftingFactor)
+
+        L = numel(nodes);
+
+        baseEdges = zeros(L, 2);
+
+        for q = 1:L
+
+            next = mod(q, L) + 1;
+
+            node1 = (nodes(q) - 1)*liftingFactor + phases(q) + 1;
+
+            node2 = (nodes(next) - 1)*liftingFactor + phases(next) + 1;
+
+            baseEdges(q,:) = sort([node1, node2]);
+        end
+
+        baseEdges = sortrows(baseEdges);
+
+        stabilizerSize = 0;
+
+        for translation = 0:liftingFactor-1
+
+            translatedEdges = zeros(L, 2);
+
+            for q = 1:L
+
+                next = mod(q, L) + 1;
+
+                phase1 = mod(phases(q) + translation, liftingFactor);
+                phase2 = mod(phases(next) + translation, liftingFactor);
+
+                node1 = (nodes(q) - 1)*liftingFactor + phase1 + 1;
+
+                node2 = (nodes(next) - 1)*liftingFactor + phase2 + 1;
+
+                translatedEdges(q,:) = sort([node1, node2]);
+            end
+
+            translatedEdges = sortrows(translatedEdges);
+
+            if isequal(translatedEdges, baseEdges)
+                stabilizerSize = stabilizerSize + 1;
+            end
+        end
+
+        multiplicity = liftingFactor / stabilizerSize;
+
+        if abs(multiplicity - round(multiplicity)) > 1e-10
+            error('Invalid rotational orbit multiplicity.');
+        end
+
+        multiplicity = round(multiplicity);
+    end
 end
